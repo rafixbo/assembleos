@@ -1,0 +1,29 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  test:
+    strategy:
+      matrix:
+        node: [20, 22, 24]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+      - run: npm run smoke
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t assembleos .
+      - run: |
+          docker run -d --name assembleos -p 4173:4173 assembleos
+          for i in $(seq 1 20); do curl -fs http://127.0.0.1:4173/api/health && break || sleep 1; done
+          curl -fs http://127.0.0.1:4173/api/health

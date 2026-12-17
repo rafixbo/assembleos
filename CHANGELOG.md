@@ -4,6 +4,28 @@ All notable changes to AssembleOS are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/).
 
+## [1.0.1] - 2026-12-17
+
+### Fixed
+- Attendee CSV export and calendar (.ics) download now send the bearer
+  token (a plain link could not, so the server returned 403) and also
+  work in the static demo, generated from the in-browser data.
+- Draft events no longer leak through the calendar endpoint.
+- Service worker is network-first with an offline cache fallback, so a
+  new deploy is never masked by a stale app shell; demo assets are
+  cache-busted.
+- Static demo now mirrors the server: drafts stay out of Discover,
+  duplicate registrations are rejected, sold-out tiers waitlist and
+  promote on cancellation, check-in rejects cancelled/waitlisted
+  tickets and counts once, series cloning creates real copies, venues
+  and API tokens persist, feedback/agenda/announcements are scoped per
+  event, analytics reflect registrations, admin role changes and
+  logout no longer hit missing demo routes, and organizer tools ask
+  for login when signed out.
+- Event search keeps keyboard focus while typing; ticket tiers are
+  keyboard selectable.
+- 51 tests, including static-demo regression tests.
+
 ## [1.0.0] - 2026-12-17
 
 ### Added

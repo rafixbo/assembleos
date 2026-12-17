@@ -126,7 +126,7 @@ CLI ───────────REST───────>        │      
 
 ```bash
 npm run lint    # syntax check + secret scan (no dependencies)
-npm test        # 45 unit + API integration tests (node:test)
+npm test        # 51 unit + API integration tests (node:test)
 npm run build   # static demo bundle into dist/
 npm run smoke   # boot the real server and exercise the golden path
 npm run dev     # watch mode

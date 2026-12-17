@@ -71,6 +71,50 @@ async function api(path, options = {}) {
 
 const post = (path, body) => api(path, { method: 'POST', body: JSON.stringify(body || {}) });
 
+function saveBlob(content, type, filename) {
+  const url = URL.createObjectURL(new Blob([content], { type }));
+  const a = document.createElement('a');
+  a.href = url; a.download = filename; a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/* Authenticated file download. A plain <a href> cannot send the bearer
+   token, so exports must fetch with the token and save the blob. In demo
+   mode the file is generated from the in-browser data instead. */
+async function downloadExport(kind, event, attendees = []) {
+  if (state.demo) {
+    if (kind === 'ics') {
+      const stamp = (iso) => new Date(iso).toISOString().replace(/[-:]/g, '').split('.')[0] + 'Z';
+      const escIcs = (v) => String(v || '').replace(/\\/g, '\\\\').replace(/;/g, '\\;').replace(/,/g, '\\,').replace(/\n/g, '\\n');
+      const place = event.venue ? `${event.venue.name}, ${event.venue.city}` : (event.onlineUrl || '');
+      saveBlob([
+        'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//AssembleOS//Demo//EN', 'BEGIN:VEVENT',
+        `UID:${event.id}@assembleos.demo`, `DTSTAMP:${stamp(new Date().toISOString())}`,
+        `DTSTART:${stamp(event.startsAt)}`, `DTEND:${stamp(event.endsAt)}`,
+        `SUMMARY:${escIcs(event.title)}`, `DESCRIPTION:${escIcs(event.summary || '')}`,
+        `LOCATION:${escIcs(place)}`, 'END:VEVENT', 'END:VCALENDAR', '',
+      ].join('\r\n'), 'text/calendar', `${event.slug}.ics`);
+    } else {
+      const cell = (v) => '"' + String(v ?? '').replace(/"/g, '""') + '"';
+      const rows = [['name', 'email', 'ticket', 'status', 'checkin_code', 'registered_at'],
+        ...attendees.map((a) => [a.name, a.email, a.tierName || '', a.status, a.checkinCode || '', a.createdAt])];
+      saveBlob(rows.map((row) => row.map(cell).join(',')).join('\n') + '\n', 'text/csv', `${event.slug}-attendees.csv`);
+    }
+    toast('Download started.');
+    return;
+  }
+  const path = kind === 'ics'
+    ? `/api/events/${event.slug}/calendar.ics`
+    : `/api/events/${event.id}/attendees.csv`;
+  const res = await fetch(path, {
+    headers: state.token ? { authorization: `Bearer ${state.token}` } : {},
+  });
+  if (!res.ok) throw new Error(`download failed (${res.status})`);
+  saveBlob(await res.blob(), res.headers.get('content-type') || 'application/octet-stream',
+    kind === 'ics' ? `${event.slug}.ics` : `${event.slug}-attendees.csv`);
+  toast('Download started.');
+}
+
 /* ---------------- demo dataset (static hosting) ---------------- */
 const demoDb = (() => {
   const now = Date.now();
@@ -106,6 +150,9 @@ const demoDb = (() => {
   }));
   return {
     events,
+    venues: [venue],
+    tokens: [],
+    audit: [],
     tickets: [],
     notifications: [{ id: 'ntf_demo', title: 'Welcome to the demo', body: 'This is static demo data. Self-host AssembleOS for the real thing.', read: false, createdAt: new Date(now).toISOString() }],
     agenda: [
@@ -137,36 +184,64 @@ async function demoApi(path, options = {}) {
     return ok({ token: 'demo-token', user: { id: 'usr_demo', name: body.name || 'Demo Organizer', email: body.email || 'demo@example.org', role: 'admin' } });
   }
   if (pathname === '/api/me') return ok({ user: state.user });
-  if (pathname === '/api/me/tickets') return ok({ tickets: demoDb.tickets });
+  if (pathname === '/api/me/tickets') {
+    const seq = (t) => Number(String(t.id).split('_').pop()) || 0;
+    return ok({ tickets: [...demoDb.tickets].sort((a, b) => seq(b) - seq(a)) });
+  }
   if (pathname === '/api/me/notifications') {
     return ok({ notifications: demoDb.notifications, unread: demoDb.notifications.filter((n) => !n.read).length });
   }
   if (pathname === '/api/me/notifications/read') { demoDb.notifications.forEach((n) => { n.read = true; }); return ok({ ok: true }); }
-  if (pathname === '/api/me/api-tokens' && method === 'GET') return ok({ tokens: [] });
-  if (pathname === '/api/me/api-tokens' && method === 'POST') return ok({ token: 'aos_demo_token_not_real', id: 'tok_demo', name: body.name });
-  if (pathname === '/api/venues' && method === 'GET') return ok({ venues: [demoDb.events[0].venue] });
-  if (pathname === '/api/venues' && method === 'POST') return ok({ venue: { id: `ven_${++demoDb.counter}`, ...body } });
+  if (pathname === '/api/auth/logout') return ok({ ok: true });
+  if (pathname === '/api/me/api-tokens' && method === 'GET') return ok({ tokens: demoDb.tokens });
+  if (pathname === '/api/me/api-tokens' && method === 'POST') {
+    const record = { id: `tok_demo_${++demoDb.counter}`, name: body.name || 'API token', createdAt: new Date().toISOString(), lastUsedAt: null };
+    demoDb.tokens.unshift(record);
+    return ok({ token: 'aos_demo_token_not_real', id: record.id, name: record.name });
+  }
+  if (pathname === '/api/venues' && method === 'GET') return ok({ venues: demoDb.venues });
+  if (pathname === '/api/venues' && method === 'POST') {
+    if (!body.name || String(body.name).trim().length < 2) fail('venue name is required');
+    const venue = { id: `ven_${++demoDb.counter}`, name: String(body.name).trim(), city: body.city || '', address: body.address || '', capacity: body.capacity ?? null };
+    demoDb.venues.push(venue);
+    return ok({ venue });
+  }
+  if (parts[1] === 'admin' && parts[2] === 'users' && parts[3] && method === 'PATCH') {
+    if (!['admin', 'organizer', 'attendee'].includes(body.role)) fail('invalid role');
+    if (state.user && parts[3] === state.user.id && body.role !== 'admin') fail('you cannot demote yourself');
+    demoDb.audit.unshift({ at: new Date().toISOString(), action: 'user.role-changed', target: parts[3] });
+    return ok({ user: { ...(state.user || {}), id: parts[3], role: body.role } });
+  }
   if (pathname === '/api/admin/overview') {
     return ok({
       stats: { users: 128, events: demoDb.events.length, publishedEvents: demoDb.events.length, registrations: 342, checkedIn: 96 },
-      users: [state.user].filter(Boolean), audit: [],
+      users: [state.user].filter(Boolean), audit: demoDb.audit,
     });
   }
   if (pathname === '/api/events' && method === 'GET') {
-    let list = [...demoDb.events];
+    const mine = query.get('mine') === '1';
+    let list = demoDb.events.filter((e) => (mine ? true : e.status === 'published'));
+    if (!mine && query.get('upcoming') === '1') list = list.filter((e) => Date.parse(e.endsAt) >= Date.now());
     const q = (query.get('q') || '').toLowerCase();
-    if (q) list = list.filter((e) => `${e.title} ${e.summary} ${e.tags.join(' ')}`.toLowerCase().includes(q));
+    if (q) list = list.filter((e) => `${e.title} ${e.summary} ${(e.tags || []).join(' ')}`.toLowerCase().includes(q));
     if (query.get('category')) list = list.filter((e) => e.category === query.get('category'));
     if (query.get('sort') === 'title') list.sort((a, b) => a.title.localeCompare(b.title));
+    else if (query.get('sort') === 'newest') list.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
     else list.sort((a, b) => Date.parse(a.startsAt) - Date.parse(b.startsAt));
-    return ok({ events: list });
+    return ok({ events: list.map((e) => ({ ...e, canManage: Boolean(state.user) })) });
   }
   if (pathname === '/api/events' && method === 'POST') {
+    if (!body.title || String(body.title).trim().length < 3) fail('title is required');
+    const baseSlug = String(body.title).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'event';
+    let slug = baseSlug; let n = 2;
+    while (demoDb.events.some((e) => e.slug === slug)) slug = `${baseSlug}-${n++}`;
     const event = {
-      ...body, id: `evt_demo_new_${++demoDb.counter}`,
-      slug: body.title.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
-      status: body.status || 'published', tags: body.tags || [], coverHue: 262,
-      venue: null, tiers: [], counts: { confirmed: 0, waitlisted: 0, checkedIn: 0 },
+      ...body, id: `evt_demo_new_${++demoDb.counter}`, slug,
+      title: String(body.title).trim(),
+      status: body.status === 'draft' ? 'draft' : 'published',
+      tags: body.tags || [], coverHue: Number.isInteger(body.coverHue) ? body.coverHue : 262,
+      venue: demoDb.venues.find((v) => v.id === body.venueId) || null,
+      tiers: [], counts: { confirmed: 0, waitlisted: 0, checkedIn: 0 },
       isFavorite: false, canManage: true, createdAt: new Date().toISOString(),
     };
     demoDb.events.unshift(event);
@@ -177,7 +252,12 @@ async function demoApi(path, options = {}) {
     if (!event) fail('event not found');
     const action = parts[3];
     if (!action && method === 'GET') {
-      return ok({ event, agenda: demoDb.agenda, announcements: demoDb.announcements, feedback: demoDb.feedback });
+      if (event.status === 'draft' && !state.user) fail('event not found');
+      const scoped = (items) => items.filter((item) => !item.eventId || item.eventId === event.id);
+      return ok({
+        event: { ...event, canManage: Boolean(state.user) },
+        agenda: scoped(demoDb.agenda), announcements: scoped(demoDb.announcements), feedback: scoped(demoDb.feedback),
+      });
     }
     if (!action && method === 'PATCH') { Object.assign(event, body); return ok({ event }); }
     if (!action && method === 'DELETE') {
@@ -186,17 +266,32 @@ async function demoApi(path, options = {}) {
     }
     if (action === 'favorite') { event.isFavorite = !event.isFavorite; return ok({ isFavorite: event.isFavorite }); }
     if (action === 'register') {
+      if (event.status !== 'published') fail('registration is not open for this event');
+      const name = String(body.name || '').trim();
+      const email = String(body.email || '').trim().toLowerCase();
+      if (name.length < 2) fail('name is required');
+      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) fail('a valid email is required');
       const tier = event.tiers.find((t) => t.id === body.tierId) || event.tiers[0];
+      if (!tier) fail('choose a ticket tier');
+      if (demoDb.tickets.some((t) => t.eventId === event.id && t.email === email && t.status !== 'cancelled'))
+        fail('this email already has a registration for the event');
+      const tierFull = tier.availability && tier.availability.remaining <= 0;
+      const eventFull = event.capacity != null && event.counts.confirmed >= event.capacity;
+      const status = (tierFull || eventFull) ? 'waitlisted' : 'confirmed';
       const ticket = {
-        id: `reg_demo_${++demoDb.counter}`, eventId: event.id, tierId: tier?.id,
-        name: body.name, email: body.email, status: 'confirmed',
+        id: `reg_demo_${++demoDb.counter}`, eventId: event.id, tierId: tier.id,
+        name, email, status,
         checkinCode: Math.random().toString(16).slice(2, 10).toUpperCase(),
-        createdAt: new Date().toISOString(), waitlistPosition: null,
+        createdAt: new Date().toISOString(),
+        waitlistPosition: status === 'waitlisted' ? event.counts.waitlisted + 1 : null,
         event: { id: event.id, slug: event.slug, title: event.title, startsAt: event.startsAt, endsAt: event.endsAt, status: event.status },
-        tierName: tier?.name || 'General admission',
+        tierName: tier.name,
       };
-      demoDb.tickets.unshift(ticket);
-      event.counts.confirmed += 1;
+      demoDb.tickets.push(ticket);
+      if (status === 'confirmed') {
+        event.counts.confirmed += 1;
+        if (tier.availability) tier.availability.remaining = Math.max(0, tier.availability.remaining - 1);
+      } else event.counts.waitlisted += 1;
       return ok({ registration: ticket });
     }
     if (action === 'tiers' && method === 'POST') {
@@ -205,46 +300,121 @@ async function demoApi(path, options = {}) {
       return ok({ tier });
     }
     if (action === 'agenda' && method === 'POST') {
-      const session = { id: `ses_${++demoDb.counter}`, eventId: event.id, ...body };
+      const session = { id: `ses_${++demoDb.counter}`, ...body, eventId: event.id };
       demoDb.agenda.push(session);
       return ok({ session, conflicts: [] });
     }
     if (action === 'announcements' && method === 'POST') {
-      const announcement = { id: `ann_${++demoDb.counter}`, eventId: event.id, createdAt: new Date().toISOString(), ...body };
+      const announcement = { id: `ann_${++demoDb.counter}`, createdAt: new Date().toISOString(), ...body, eventId: event.id };
       demoDb.announcements.unshift(announcement);
+      demoDb.notifications.unshift({ id: `ntf_${++demoDb.counter}`, title: `Update: ${event.title}`, body: announcement.title, read: false, createdAt: new Date().toISOString() });
       return ok({ announcement });
     }
     if (action === 'feedback' && method === 'POST') {
-      const entry = { id: `fbk_${++demoDb.counter}`, createdAt: new Date().toISOString(), name: state.user?.name || 'Anonymous', ...body };
+      const entry = { id: `fbk_${++demoDb.counter}`, createdAt: new Date().toISOString(), name: state.user?.name || 'Anonymous', ...body, eventId: event.id };
       demoDb.feedback.unshift(entry);
       return ok({ feedback: entry });
     }
     if (action === 'attendees') return ok({ attendees: demoDb.tickets.filter((t) => t.eventId === event.id) });
     if (action === 'analytics') {
+      const regs = demoDb.tickets.filter((t) => t.eventId === event.id);
+      const active = regs.filter((t) => t.status === 'confirmed' || t.status === 'checked_in');
+      const feedback = demoDb.feedback.filter((f) => !f.eventId || f.eventId === event.id);
+      const byDay = new Map();
+      for (const t of regs) {
+        const day = String(t.createdAt).slice(0, 10);
+        byDay.set(day, (byDay.get(day) || 0) + 1);
+      }
       return ok({
         analytics: {
           capacity: event.capacity, seatsTaken: event.counts.confirmed,
           fillRate: event.capacity ? Math.round((event.counts.confirmed / event.capacity) * 1000) / 10 : null,
           confirmed: event.counts.confirmed, checkedIn: event.counts.checkedIn,
-          waitlisted: event.counts.waitlisted, cancelled: 0, checkinRate: 0,
-          revenueCents: 0, byTier: event.tiers.map((t) => ({ tierId: t.id, name: t.name, quantity: t.quantity, sold: 0, waitlisted: 0 })),
-          registrationsByDay: [], feedbackCount: demoDb.feedback.length, averageRating: 5,
+          waitlisted: event.counts.waitlisted,
+          cancelled: regs.filter((t) => t.status === 'cancelled').length,
+          checkinRate: event.counts.confirmed ? Math.round((event.counts.checkedIn / event.counts.confirmed) * 1000) / 10 : 0,
+          revenueCents: active.reduce((sum, t) => sum + (event.tiers.find((tier) => tier.id === t.tierId)?.priceCents || 0), 0),
+          byTier: event.tiers.map((t) => ({
+            tierId: t.id, name: t.name, quantity: t.quantity,
+            sold: active.filter((r) => r.tierId === t.id).length,
+            waitlisted: regs.filter((r) => r.tierId === t.id && r.status === 'waitlisted').length,
+          })),
+          registrationsByDay: [...byDay.entries()].sort().map(([day, count]) => ({ day, count })),
+          feedbackCount: feedback.length,
+          averageRating: feedback.length ? Math.round((feedback.reduce((sum, f) => sum + f.rating, 0) / feedback.length) * 10) / 10 : null,
         },
       });
     }
     if (action === 'checkin') {
-      const ticket = demoDb.tickets.find((t) => t.eventId === event.id && t.checkinCode === String(body.code || '').toUpperCase());
-      if (!ticket) fail('no registration matches that check-in code');
+      const ticket = demoDb.tickets.find((t) => t.eventId === event.id && t.checkinCode === String(body.code || '').trim().toUpperCase());
+      if (!ticket || ticket.status === 'cancelled') fail('no registration matches that check-in code');
+      if (ticket.status === 'waitlisted') fail('this attendee is still on the waitlist');
       const already = ticket.status === 'checked_in';
-      ticket.status = 'checked_in';
+      if (!already) { ticket.status = 'checked_in'; event.counts.checkedIn += 1; }
       return ok({ registration: ticket, alreadyCheckedIn: already });
     }
-    if (action === 'clone-series') return ok({ created: [] });
+    if (action === 'clone-series') {
+      const count = Math.min(52, Math.max(2, Number(body.count) || 2));
+      const stepDays = body.frequency === 'monthly' ? null : (body.frequency === 'biweekly' ? 14 : 7);
+      const duration = Date.parse(event.endsAt) - Date.parse(event.startsAt);
+      const created = [];
+      for (let i = 1; i < count; i++) {
+        const start = new Date(event.startsAt);
+        if (stepDays) start.setDate(start.getDate() + stepDays * i);
+        else start.setMonth(start.getMonth() + i);
+        const baseSlug = event.slug.replace(/-\d+$/, '');
+        let slug = `${baseSlug}-${i + 1}`; let n = 2;
+        while (demoDb.events.some((e) => e.slug === slug)) slug = `${baseSlug}-${i + 1}-${n++}`;
+        const copy = {
+          ...event, id: `evt_demo_clone_${++demoDb.counter}`, slug,
+          startsAt: start.toISOString(), endsAt: new Date(start.getTime() + duration).toISOString(),
+          tiers: event.tiers.map((t) => ({ ...t, id: `tier_demo_${++demoDb.counter}`, availability: { state: 'available', remaining: t.quantity } })),
+          counts: { confirmed: 0, waitlisted: 0, checkedIn: 0 },
+          createdAt: new Date().toISOString(),
+        };
+        copy.tiers.forEach((t) => { t.eventId = copy.id; });
+        demoDb.events.push(copy);
+        created.push(copy.id);
+      }
+      return ok({ created });
+    }
   }
   if (parts[1] === 'registrations' && parts[3] === 'cancel') {
     const ticket = demoDb.tickets.find((t) => t.id === parts[2]);
-    if (ticket) ticket.status = 'cancelled';
-    return ok({ registration: ticket, promoted: 0 });
+    if (!ticket) fail('registration not found');
+    if (ticket.status === 'cancelled') fail('registration is already cancelled');
+    if (ticket.status === 'checked_in') fail('checked-in registrations cannot be cancelled');
+    const event = demoDb.events.find((e) => e.id === ticket.eventId);
+    const wasConfirmed = ticket.status === 'confirmed';
+    ticket.status = 'cancelled';
+    ticket.waitlistPosition = null;
+    let promoted = 0;
+    if (event) {
+      if (wasConfirmed) {
+        event.counts.confirmed = Math.max(0, event.counts.confirmed - 1);
+        const tier = event.tiers.find((t) => t.id === ticket.tierId);
+        if (tier?.availability) tier.availability.remaining += 1;
+        const next = demoDb.tickets.find((t) => t.eventId === event.id && t.status === 'waitlisted');
+        if (next) {
+          const nextTier = event.tiers.find((t) => t.id === next.tierId);
+          if (!nextTier?.availability || nextTier.availability.remaining > 0) {
+            next.status = 'confirmed';
+            next.waitlistPosition = null;
+            event.counts.confirmed += 1;
+            event.counts.waitlisted = Math.max(0, event.counts.waitlisted - 1);
+            if (nextTier?.availability) nextTier.availability.remaining -= 1;
+            promoted = 1;
+          }
+        }
+      } else {
+        event.counts.waitlisted = Math.max(0, event.counts.waitlisted - 1);
+      }
+      let position = 1;
+      for (const t of demoDb.tickets) {
+        if (t.eventId === event.id && t.status === 'waitlisted') t.waitlistPosition = position++;
+      }
+    }
+    return ok({ registration: ticket, promoted });
   }
   return fail(`demo mode: ${method} ${pathname} is not available`);
 }
@@ -354,6 +524,7 @@ function eventCard(event) {
   </article>`;
 }
 
+let restoreSearchFocus = false;
 async function viewDiscover() {
   const params = new URLSearchParams({ upcoming: '1', sort: state.filters.sort });
   if (state.filters.q) params.set('q', state.filters.q);
@@ -387,10 +558,20 @@ async function viewDiscover() {
     ${events.length ? `<div class="cards">${events.map(eventCard).join('')}</div>`
       : '<div class="panel empty"><h2>No events match</h2><p>Try a different search, or organize the first one.</p></div>'}
   `;
+  if (restoreSearchFocus) {
+    restoreSearchFocus = false;
+    const input = $('#filter-q');
+    input.focus();
+    input.setSelectionRange(input.value.length, input.value.length);
+  }
   let debounce;
   $('#filter-q').oninput = (e) => {
     clearTimeout(debounce);
-    debounce = setTimeout(() => { state.filters.q = e.target.value; viewDiscover(); }, 300);
+    debounce = setTimeout(() => {
+      state.filters.q = e.target.value;
+      restoreSearchFocus = true;
+      viewDiscover();
+    }, 300);
   };
   $('#filter-category').onchange = (e) => { state.filters.category = e.target.value; viewDiscover(); };
   $('#filter-sort').onchange = (e) => { state.filters.sort = e.target.value; viewDiscover(); };
@@ -464,7 +645,7 @@ function viewEvent() {
           <p>${esc(event.description || event.summary).replace(/\n/g, '<br>')}</p>
           <div class="tags">${(event.tags || []).map((t) => `<span class="tag">#${esc(t)}</span>`).join('')}</div>
           <p style="margin-top:1rem">
-            ${state.demo ? '' : `<a class="btn btn-sm" href="/api/events/${event.slug}/calendar.ics">Add to calendar (.ics)</a>`}
+            <button class="btn btn-sm" id="ics-btn">Add to calendar (.ics)</button>
             <button class="btn btn-sm" id="fav-btn">${event.isFavorite ? '♥ Saved' : '♡ Save event'}</button>
           </p>
         </section>
@@ -505,11 +686,15 @@ function viewEvent() {
             <p class="small">Sold out? Register anyway — the waitlist promotes automatically when a seat opens.</p>
           </form>
         </section>
-        ${event.canManage ? '<section class="panel" id="organizer-tools"><h2>Organizer tools</h2><p class="loading">Loading…</p></section>' : ''}
+        ${event.canManage ? '<section class="panel" id="organizer-tools"><h2>Organizer tools</h2><p class="loading">Loading…</p></section>'
+          : `<section class="panel"><h2>Organizer tools</h2><p class="small">${state.demo ? 'Log in with any email and password to explore check-in, analytics, tiers, agenda and exports for this demo event.' : 'Log in as the organizer to manage this event.'}</p><button class="btn btn-sm" id="org-tools-login">Log in</button></section>`}
       </div>
     </div>
   `;
   $('#back-btn').onclick = () => { state.view = 'discover'; renderChrome(); render(); };
+  $('#ics-btn').onclick = async () => {
+    try { await downloadExport('ics', event); } catch (err) { toast(err.message, true); }
+  };
   $('#fav-btn').onclick = async () => {
     if (!state.user) return authModal();
     try {
@@ -520,6 +705,13 @@ function viewEvent() {
   };
   app.querySelectorAll('[data-tier]').forEach((el) => {
     el.onclick = () => { state.selectedTier = el.dataset.tier; viewEvent(); };
+    el.onkeydown = (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        state.selectedTier = el.dataset.tier;
+        viewEvent();
+      }
+    };
   });
   $('#register-form').onsubmit = async (e) => {
     e.preventDefault();
@@ -544,6 +736,8 @@ function viewEvent() {
       openEvent(event.slug);
     } catch (err) { toast(err.message, true); }
   };
+  const orgLogin = $('#org-tools-login');
+  if (orgLogin) orgLogin.onclick = () => authModal();
   if (event.canManage) loadOrganizerTools(event);
 }
 
@@ -572,7 +766,7 @@ async function loadOrganizerTools(event) {
         <div class="field"><label for="checkin-code">Check in by code</label>
         <input id="checkin-code" placeholder="8-character code" style="text-transform:uppercase"></div>
         <button class="btn btn-primary btn-sm">Check in</button>
-        ${state.demo ? '' : `<a class="btn btn-sm" href="/api/events/${event.id}/attendees.csv">Export CSV</a>`}
+        <button class="btn btn-sm" type="button" id="export-csv">Export CSV</button>
       </form>
       <div class="table-wrap"><table>
         <thead><tr><th>Name</th><th>Ticket</th><th>Status</th><th>Code</th></tr></thead>
@@ -624,6 +818,9 @@ async function loadOrganizerTools(event) {
         <button class="btn btn-sm btn-danger" id="delete-event">Delete event</button>
       </div>
     `;
+    $('#export-csv').onclick = async () => {
+      try { await downloadExport('csv', event, attendees); } catch (err) { toast(err.message, true); }
+    };
     $('#checkin-form').onsubmit = async (e) => {
       e.preventDefault();
       try {

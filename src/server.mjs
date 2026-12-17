@@ -168,7 +168,7 @@ export function createApp({ dataFile, secret } = {}) {
 
   // ---- public / meta ----
   route('GET', '/api/health', async (req, res) => {
-    sendJson(res, 200, { ok: true, name: 'AssembleOS', version: '1.0.0', time: new Date().toISOString() });
+    sendJson(res, 200, { ok: true, name: 'AssembleOS', version: '1.0.1', time: new Date().toISOString() });
   });
   route('GET', '/api/meta', async (req, res) => {
     sendJson(res, 200, { categories: CATEGORIES, stats: platformAnalytics(db.events, db.registrations, db.users) });
@@ -441,9 +441,10 @@ export function createApp({ dataFile, secret } = {}) {
     sendJson(res, 201, { created });
   });
 
-  route('GET', '/api/events/:id/calendar.ics', async (req, res, params) => {
+  route('GET', '/api/events/:id/calendar.ics', async (req, res, params, user) => {
     const event = findEvent(params.id);
     if (!event) return fail(res, 404, 'event not found');
+    if (event.status === 'draft' && !canManageEvent(user, event)) return fail(res, 404, 'event not found');
     const venue = db.venues.find((v) => v.id === event.venueId);
     res.writeHead(200, { 'content-type': 'text/calendar; charset=utf-8' });
     res.end(toICalendar(event, { venueName: venue ? `${venue.name}, ${venue.city}` : '' }));
